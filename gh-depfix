@@ -107,9 +107,20 @@ EOF
 
 enable_org() {
   local org=$1 yes=$2 dry=$3 repos count
-  repos=$(gh repo list "$org" --limit 1000 --no-archived --source --json nameWithOwner -q '.[].nameWithOwner')
+  local all
+  all=$(gh repo list "$org" --limit 1000 --no-archived --source --json nameWithOwner -q '.[].nameWithOwner')
+  # Only repositories with an npm, Python or Ruby manifest at the root.
+  repos=""
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    if gh api "repos/$r/contents/" -q '.[].name' 2>/dev/null \
+        | grep -qxE 'package\.json|requirements.*\.txt|pyproject\.toml|Pipfile|Gemfile|gems\.rb'; then
+      repos+="$r"$'\n'
+    fi
+  done <<<"$all"
+  repos=${repos%$'\n'}
   count=$(printf '%s\n' "$repos" | grep -c . || true)
-  [ "$count" -gt 0 ] || die "no repositories found for $org"
+  [ "$count" -gt 0 ] || die "no repositories with npm, Python or Ruby dependencies found for $org"
   if [ "$dry" = "1" ]; then
     echo "Would set up depfix in $count repositories of $org:"
     printf '  %s\n' $repos
