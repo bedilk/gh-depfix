@@ -4,6 +4,7 @@
 #   gh depfix enable                 the current repository
 #   gh depfix enable OWNER/NAME      one repository
 #   gh depfix enable --org ORG       every active repository in an organization or account
+#                    --dry-run       list what would be set up, change nothing
 #   gh depfix status [OWNER/NAME]    is depfix set up, and is it working?
 #
 # `enable` opens a pull request that adds .github/workflows/depfix.yml and turns
@@ -16,7 +17,7 @@ WORKFLOW_PATH=".github/workflows/depfix.yml"
 BRANCH="depfix/setup"
 
 usage() {
-  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -105,10 +106,15 @@ EOF
 }
 
 enable_org() {
-  local org=$1 yes=$2 repos count
+  local org=$1 yes=$2 dry=$3 repos count
   repos=$(gh repo list "$org" --limit 1000 --no-archived --source --json nameWithOwner -q '.[].nameWithOwner')
   count=$(printf '%s\n' "$repos" | grep -c . || true)
   [ "$count" -gt 0 ] || die "no repositories found for $org"
+  if [ "$dry" = "1" ]; then
+    echo "Would set up depfix in $count repositories of $org:"
+    printf '  %s\n' $repos
+    return 0
+  fi
   echo "This opens a depfix setup pull request in $count repositories of $org."
   if [ "$yes" != "1" ]; then
     read -r -p "Continue? [y/N] " answer
@@ -143,16 +149,19 @@ cmd=${1:-}
 [ $# -gt 0 ] && shift
 case "$cmd" in
   enable)
-    org="" yes=0 repo=""
+    org="" yes=0 dry=0 repo=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --org) org=${2:-}; [ -n "$org" ] || die "--org needs a name"; shift 2 ;;
         -y|--yes) yes=1; shift ;;
+        --dry-run) dry=1; shift ;;
         -h|--help) usage ;;
         *) repo=$1; shift ;;
       esac
     done
-    if [ -n "$org" ]; then enable_org "$org" "$yes"; else enable_repo "${repo:-$(current_repo)}"; fi
+    if [ -n "$org" ]; then enable_org "$org" "$yes" "$dry"
+    elif [ "$dry" = "1" ]; then echo "Would set up depfix in ${repo:-$(current_repo)}"
+    else enable_repo "${repo:-$(current_repo)}"; fi
     ;;
   status) status_repo "${1:-$(current_repo)}" ;;
   ""|-h|--help|help) usage ;;
