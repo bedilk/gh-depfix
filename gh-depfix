@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# gh depfix: set up depfix (Dependabot for APIs) on GitHub repositories.
+#
+#   gh depfix enable                 the current repository
+#   gh depfix enable OWNER/NAME      one repository
+#   gh depfix enable --org ORG       every active repository in an organization or account
+#   gh depfix status [OWNER/NAME]    is depfix set up, and is it working?
+#
+# `enable` opens a pull request that adds .github/workflows/depfix.yml and turns
+# on "Allow GitHub Actions to create and approve pull requests". Merge the pull
+# request and depfix runs every Monday (or run it now from the Actions tab).
+set -euo pipefail
+
+ACTION_REF="bedilk/depfix-action@v1"
+WORKFLOW_PATH=".github/workflows/depfix.yml"
+BRANCH="depfix/setup"
+
+usage() {
+  sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+die() { echo "gh depfix: $*" >&2; exit 1; }
+
+workflow_yaml() {
+  cat <<EOF
+name: depfix
+on:
+  schedule:
+    - cron: '0 8 * * 1'   # every Monday at 8am UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  depfix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ${ACTION_REF}
+EOF
+}
+
+current_repo() {
+  gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null \
+    || die "not inside a GitHub repository; pass OWNER/NAME or --org ORG"
+}
+
+allow_actions_prs() {
+  # Settings -> Actions -> General -> Allow GitHub Actions to create and approve pull requests.
+  local repo=$1 current
+  current=$(gh api "repos/$repo/actions/permissions/workflow" -q .default_workflow_permissions 2>/dev/null) || return 1
+  gh api -X PUT "repos/$repo/actions/permissions/workflow" \
+    -f default_workflow_permissions="$current" -F can_approve_pull_request_reviews=true >/dev/null 2>&1
+}
+
+enable_repo() {
+  local repo=$1 base sha existing pr
+  base=$(gh api "repos/$repo" -q .default_branch) || { echo "  $repo: not found or no access"; return 1; }
+
+  if allow_actions_prs "$repo"; then
+    echo "  $repo: Actions may open pull requests"
+  else
+    echo "  $repo: could not change the Actions setting (an organization policy may lock it)."
+    echo "         depfix still runs, and links to each pull request it couldn't open."
+  fi
+
+  if gh api "repos/$repo/contents/$WORKFLOW_PATH?ref=$base" >/dev/null 2>&1; then
+    echo "  $repo: already has $WORKFLOW_PATH"
+    return 0
+  fi
+  existing=$(gh pr list -R "$repo" --head "$BRANCH" --state open --json url -q '.[0].url' 2>/dev/null || true)
+  if [ -n "$existing" ]; then
+    echo "  $repo: setup pull request already open: $existing"
+    return 0
+  fi
+
+  sha=$(gh api "repos/$repo/git/ref/heads/$base" -q .object.sha)
+  gh api -X POST "repos/$repo/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$sha" >/dev/null 2>&1 \
+    || gh api -X PATCH "repos/$repo/git/refs/heads/$BRANCH" -f sha="$sha" -F force=true >/dev/null
+  if ! gh api -X PUT "repos/$repo/contents/$WORKFLOW_PATH" \
+      -f message="Enable depfix" \
+      -f content="$(workflow_yaml | base64 | tr -d '\n')" \
+      -f branch="$BRANCH" >/dev/null 2>&1; then
+    echo "  $repo: could not add the workflow file. If your gh login lacks the 'workflow'"
+    echo "         scope, run: gh auth refresh -s workflow"
+    return 1
+  fi
+  pr=$(gh pr create -R "$repo" --base "$base" --head "$BRANCH" \
+    --title "Enable depfix" \
+    --body "$(cat <<'EOF'
+This adds depfix, which keeps the SDKs this repository uses (OpenAI, Stripe, Sentry and more) up to date, like Dependabot, and rewrites code when a new version breaks it.
+
+- Runs every Monday, or on demand from the **Actions** tab.
+- Opens one pull request per dependency. Comment `@depfix rebase` or `@depfix ignore this version` on them.
+- No API key or secret needed.
+- Optional settings go in `.depfix.yml`: https://github.com/bedilk/depfix-agents/blob/main/.depfix.yml.example
+
+Merge this pull request to turn it on.
+EOF
+)")
+  echo "  $repo: opened $pr"
+}
+
+enable_org() {
+  local org=$1 yes=$2 repos count
+  repos=$(gh repo list "$org" --limit 1000 --no-archived --source --json nameWithOwner -q '.[].nameWithOwner')
+  count=$(printf '%s\n' "$repos" | grep -c . || true)
+  [ "$count" -gt 0 ] || die "no repositories found for $org"
+  echo "This opens a depfix setup pull request in $count repositories of $org."
+  if [ "$yes" != "1" ]; then
+    read -r -p "Continue? [y/N] " answer
+    [[ "$answer" =~ ^[Yy] ]] || exit 0
+  fi
+  local failed=0
+  while IFS= read -r repo; do
+    enable_repo "$repo" || failed=$((failed + 1))
+  done <<<"$repos"
+  [ "$failed" -eq 0 ] || echo "$failed repositories need attention (see above)."
+}
+
+status_repo() {
+  local repo=$1 base setting run
+  base=$(gh api "repos/$repo" -q .default_branch)
+  if gh api "repos/$repo/contents/$WORKFLOW_PATH?ref=$base" >/dev/null 2>&1; then
+    echo "workflow:      $WORKFLOW_PATH on $base"
+  else
+    echo "workflow:      missing (run: gh depfix enable $repo)"
+  fi
+  setting=$(gh api "repos/$repo/actions/permissions/workflow" -q .can_approve_pull_request_reviews 2>/dev/null || echo unknown)
+  echo "Actions PRs:   $([ "$setting" = true ] && echo allowed || echo "not allowed ($setting)")"
+  run=$(gh run list -R "$repo" --workflow depfix.yml --limit 1 \
+    --json conclusion,createdAt,url -q '.[0] | "\(.conclusion // "running") \(.createdAt) \(.url)"' 2>/dev/null || true)
+  echo "last run:      ${run:-none yet}"
+  echo "open PRs:"
+  gh pr list -R "$repo" --state open --json number,title,headRefName \
+    -q '.[] | select(.headRefName | startswith("depfix/")) | "  #\(.number) \(.title)"'
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  enable)
+    org="" yes=0 repo=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --org) org=${2:-}; [ -n "$org" ] || die "--org needs a name"; shift 2 ;;
+        -y|--yes) yes=1; shift ;;
+        -h|--help) usage ;;
+        *) repo=$1; shift ;;
+      esac
+    done
+    if [ -n "$org" ]; then enable_org "$org" "$yes"; else enable_repo "${repo:-$(current_repo)}"; fi
+    ;;
+  status) status_repo "${1:-$(current_repo)}" ;;
+  ""|-h|--help|help) usage ;;
+  *) echo "unknown command: $cmd" >&2; usage 1 ;;
+esac
